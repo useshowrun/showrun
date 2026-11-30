@@ -212,10 +212,23 @@ function parseVanityName(input) {
   return match ? decodeURIComponent(match[1]) : input;
 }
 
+// A member id instead of a vanity name: "ACoAA…" (LinkedIn) or "ACwAA…" (Sales
+// Navigator), bare or inside a urn:li:fsd_profile / fs_salesProfile / member-style
+// URN or a /in/ACoAA… or /sales/lead/ACwAA…,… URL. The vanity-name lookup below
+// answers "none with that publicIdentifier" for these, but the feed endpoint takes
+// urn:li:fsd_profile:<id> as it is, so no lookup is needed.
+function parseProfileId(input) {
+  const match = String(input).match(/(?:^|[:(/])(AC[ow]AA[A-Za-z0-9_-]{20,})(?=$|[,)/?&\s])/);
+  return match ? match[1] : null;
+}
+
 async function resolveProfileUrn(auth, vanityName) {
   const profiles = loadJson(PROFILES_FILE);
   const key = vanityName.toLowerCase();
   if (profiles[key]) return profiles[key];
+
+  const profileId = parseProfileId(vanityName);
+  if (profileId) return { urn: `urn:li:fsd_profile:${profileId}`, name: profileId, vanityName: profileId };
 
   const url = `https://www.linkedin.com/voyager/api/voyagerIdentityDashProfiles?q=memberIdentity&memberIdentity=${encodeURIComponent(vanityName)}&decorationId=com.linkedin.voyager.dash.deco.identity.profile.WebTopCardCore-19`;
   const { data } = await apiFetch(auth, url, { headers: { 'accept': 'application/vnd.linkedin.normalized+json+2.1' } });
@@ -617,12 +630,12 @@ switch (command) {
     const { flags, positional } = parseFlags(args);
     const input = positional[0];
     if (!input) {
-      console.error('Usage: node linkedin-posts.mjs feed <vanityName|url> [--count=10]');
+      console.error('Usage: node linkedin-posts.mjs feed <vanityName|url|profileId|profileUrn> [--count=10]');
       process.exit(1);
     }
 
     const auth = getAuth();
-    const vanityName = parseVanityName(input);
+    const vanityName = parseProfileId(input) || parseVanityName(input);
     const count = parseInt(flags.count || '10');
 
     console.log(`Resolving ${vanityName}...`);
@@ -892,7 +905,7 @@ switch (command) {
 Commands:
   auth                                    Authenticate via Chrome (one-time)
   my-feed [--sort=relevant|recent]         Your LinkedIn home feed
-  feed <vanityName|url> [--count=10]      Fetch a specific user's posts
+  feed <vanityName|url|profileId> [--count=10]  Fetch a specific user's posts
   details <activity>                      View full post details
   comments <activity> [--count] [--start] View post comments
   reactions <activity> [--count] [--start] View who reacted
