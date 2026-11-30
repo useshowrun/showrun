@@ -35,6 +35,9 @@ node scripts/linkedin-posts.mjs my-feed --count=20 --start=0
 ```bash
 node scripts/linkedin-posts.mjs feed emrahyalaz
 node scripts/linkedin-posts.mjs feed emrahyalaz --count=20
+# a member id works too (ACoAA… from LinkedIn, ACwAA… from Sales Navigator), bare or as a urn
+node scripts/linkedin-posts.mjs feed ACwAAA1bcdEFghIJklMNopQRstUVwxYZ0123456
+node scripts/linkedin-posts.mjs feed urn:li:fsd_profile:ACoAAA1bcdEFghIJklMNopQRstUVwxYZ0123456
 ```
 
 ### View full post details

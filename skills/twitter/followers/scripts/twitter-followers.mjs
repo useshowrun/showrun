@@ -114,15 +114,46 @@ class MiniCDP {
   close() { this.#ws.close(); }
 }
 
-function getBrowserWsUrl() {
+// Ask a CDP port for its browser WebSocket URL; null when nothing answers there.
+async function probeCdpPort(port, host) {
+  try {
+    const resp = await fetch(`http://${host}:${port}/json/version`, { signal: AbortSignal.timeout(3000) });
+    if (!resp.ok) return null;
+    const { webSocketDebuggerUrl } = await resp.json();
+    return webSocketDebuggerUrl || null;
+  } catch { return null; }
+}
+
+// Same resolution order as chrome-cdp/scripts/cdp.mjs: CDP_URL, CDP_PORT, the
+// DevToolsActivePort file (only if the port in it is live), then the usual ports.
+// A port file can outlive the Chrome that wrote it, and a Chrome started with its
+// own --user-data-dir writes none where we look, so the file alone is not enough.
+async function getBrowserWsUrl() {
+  const explicit = process.env.CDP_URL || process.env.CHROME_CDP_URL || process.env.BROWSER_CDP_URL;
+  if (explicit && /^wss?:\/\//.test(explicit)) return explicit;
+  const host = process.env.CDP_HOST || '127.0.0.1';
+  if (process.env.CDP_PORT) {
+    const ws = await probeCdpPort(process.env.CDP_PORT, host);
+    if (ws) return ws;
+  }
   const candidates = [
+    process.env.CDP_PORT_FILE,
     resolve(homedir(), 'Library/Application Support/Google/Chrome/DevToolsActivePort'),
     resolve(homedir(), '.config/google-chrome/DevToolsActivePort'),
-  ];
+  ].filter(Boolean);
   const portFile = candidates.find(p => existsSync(p));
-  if (!portFile) return null;
-  const lines = readFileSync(portFile, 'utf8').trim().split('\n');
-  return `ws://127.0.0.1:${lines[0]}${lines[1]}`;
+  if (portFile) {
+    const lines = readFileSync(portFile, 'utf8').trim().split('\n');
+    if (lines.length >= 2 && lines[0] && lines[1]) {
+      const ws = await probeCdpPort(lines[0], host);
+      if (ws) return ws;
+    }
+  }
+  for (const port of [9222, 9229]) {
+    const ws = await probeCdpPort(port, host);
+    if (ws) return ws;
+  }
+  return null;
 }
 
 /**
@@ -131,8 +162,8 @@ function getBrowserWsUrl() {
  * which is single-use and cannot be replayed.
  */
 async function cdpInterceptResponse(endpointPattern, navigateUrl) {
-  const browserWsUrl = getBrowserWsUrl();
-  if (!browserWsUrl) throw new Error('Chrome DevToolsActivePort not found. Is Chrome running with debugging?');
+  const browserWsUrl = await getBrowserWsUrl();
+  if (!browserWsUrl) throw new Error('No reachable Chrome CDP endpoint. Start Chrome with --remote-debugging-port=9222, or set CDP_PORT / CDP_URL.');
 
   const cdpWs = new MiniCDP();
   await cdpWs.connect(browserWsUrl);

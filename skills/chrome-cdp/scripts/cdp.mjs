@@ -157,19 +157,28 @@ function getWsUrl() {
       ];
     }) : []),
   ].filter(Boolean);
-  const portFile = candidates.find(p => existsSync(p));
-  if (!portFile) {
-    // Fallback: try common CDP ports before giving up
-    for (const port of [9222, 9229]) {
-      const ws = probePort(port, process.env.CDP_HOST);
-      if (ws) return ws;
-    }
-    throw new Error('No DevToolsActivePort found. Start Chrome with --remote-debugging-port=9222');
-  }
-  const lines = readFileSync(portFile, 'utf8').trim().split('\n');
-  if (lines.length < 2 || !lines[0] || !lines[1]) throw new Error(`Invalid DevToolsActivePort file: ${portFile}`);
   const host = process.env.CDP_HOST || '127.0.0.1';
-  return `ws://${host}:${lines[0]}${lines[1]}`;
+  const portFile = candidates.find(p => existsSync(p));
+  if (portFile) {
+    const lines = readFileSync(portFile, 'utf8').trim().split('\n');
+    // A valid port file has the live port on line 1 and the browser ws path on line 2.
+    if (lines.length >= 2 && lines[0] && lines[1]) {
+      // Confirm it isn't stale before trusting it — the file can outlive the Chrome
+      // that wrote it, or point at a different --user-data-dir than the running one.
+      const ws = probePort(lines[0], host);
+      if (ws) return ws;
+      // Stale port file: fall through to probing well-known ports below.
+    }
+    // Empty/malformed port file (Chrome still starting, or crashed) also falls through.
+  }
+  // Fallback: resolve the browser WebSocket URL from the HTTP /json/version endpoint
+  // on common CDP ports. Covers a running Chrome with a custom --user-data-dir (no
+  // discoverable port file) or a stale/empty port file.
+  for (const port of [9222, 9229]) {
+    const ws = probePort(port, host);
+    if (ws) return ws;
+  }
+  throw new Error('No reachable Chrome CDP endpoint. Start Chrome with --remote-debugging-port=9222, or set CDP_URL=ws://… (or http://host:port).');
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
