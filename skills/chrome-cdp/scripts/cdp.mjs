@@ -11,8 +11,10 @@ import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync } from '
 import { homedir } from 'os';
 import { resolve } from 'path';
 import { spawn, spawnSync } from 'child_process';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import net from 'net';
+import http from 'http';
+import https from 'https';
 
 const TIMEOUT = 15000;
 const NAVIGATION_TIMEOUT = 30000;
@@ -202,15 +204,169 @@ function getDisplayPrefixLength(targetIds) {
 // CDP WebSocket client
 // ---------------------------------------------------------------------------
 
+// Minimal RFC 6455 client over a plain HTTP upgrade. It exists for one reason: it never sends
+// an `Origin` header. Chrome rejects a DevTools WebSocket handshake that carries an Origin it
+// was not told to allow (HTTP 403, "Use --remote-allow-origins"), and some runtimes' built-in
+// WebSocket add one, which surfaces here only as "WebSocket error: error". CDP.connect() tries
+// the built-in WebSocket first and falls back to this; CDP_RAW_WEBSOCKET=1 forces it.
+// Same surface as the part of WebSocket that CDP uses: onopen/onerror/onclose/onmessage,
+// send(text), close().
+class NoOriginWebSocket {
+  onopen = null; onerror = null; onclose = null; onmessage = null;
+  #sock = null; #chunks = []; #have = 0; #fragments = []; #fragOpcode = 0; #closed = false;
+
+  constructor(wsUrl) {
+    const u = new URL(wsUrl);
+    const secure = u.protocol === 'wss:';
+    const key = randomBytes(16).toString('base64');
+    const req = (secure ? https : http).request({
+      host: u.hostname.replace(/^\[|\]$/g, ''),
+      port: u.port || (secure ? 443 : 80),
+      path: u.pathname + u.search,
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': key,
+        'Sec-WebSocket-Version': '13',
+      },
+    });
+    req.on('upgrade', (res, sock, head) => {
+      const expected = createHash('sha1')
+        .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      if (res.headers['sec-websocket-accept'] !== expected) {
+        sock.destroy();
+        this.onerror?.({ message: 'bad Sec-WebSocket-Accept in handshake' });
+        return;
+      }
+      this.#sock = sock;
+      sock.setNoDelay(true);
+      sock.on('data', (d) => this.#onData(d));
+      sock.on('error', (e) => this.onerror?.({ message: e.message }));
+      sock.on('close', () => this.#finish());
+      this.onopen?.();
+      if (head?.length) this.#onData(head);
+    });
+    req.on('response', (res) => {
+      let body = '';
+      res.on('data', (c) => { if (body.length < 500) body += c; });
+      res.on('end', () => this.onerror?.({
+        message: `handshake refused: HTTP ${res.statusCode}${body ? ' ' + body.trim().slice(0, 300) : ''}`,
+      }));
+    });
+    req.on('error', (e) => this.onerror?.({ message: e.message }));
+    req.end();
+  }
+
+  #finish() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.onclose?.();
+  }
+
+  #onData(chunk) {
+    this.#chunks.push(chunk);
+    this.#have += chunk.length;
+    for (;;) {
+      if (this.#have < 2) return;
+      let buf = this.#chunks.length === 1 ? this.#chunks[0] : Buffer.concat(this.#chunks, this.#have);
+      this.#chunks = [buf];
+      const fin = (buf[0] & 0x80) !== 0;
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2); off = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2)); off = 10;
+      }
+      const maskOff = off;
+      if (masked) off += 4;
+      if (buf.length < off + len) return;       // wait for the rest of this frame
+      let payload = buf.subarray(off, off + len);
+      if (masked) {
+        const m = buf.subarray(maskOff, maskOff + 4);
+        payload = Buffer.from(payload);
+        for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3];
+      }
+      const rest = buf.subarray(off + len);
+      this.#chunks = rest.length ? [rest] : [];
+      this.#have = rest.length;
+      this.#onFrame(fin, opcode, payload);
+      if (this.#closed) return;
+    }
+  }
+
+  #onFrame(fin, opcode, payload) {
+    if (opcode === 0x8) {                       // close
+      this.#write(0x8, payload.subarray(0, 2));
+      this.#sock?.end();
+      this.#finish();
+      return;
+    }
+    if (opcode === 0x9) { this.#write(0xA, payload); return; }   // ping -> pong
+    if (opcode === 0xA) return;                                   // pong
+    if (opcode === 0x1 || opcode === 0x2) { this.#fragments = [payload]; this.#fragOpcode = opcode; }
+    else if (opcode === 0x0) this.#fragments.push(payload);
+    else return;
+    if (!fin) return;
+    const whole = this.#fragments.length === 1 ? this.#fragments[0] : Buffer.concat(this.#fragments);
+    this.#fragments = [];
+    this.onmessage?.({ data: this.#fragOpcode === 0x1 ? whole.toString('utf8') : whole });
+  }
+
+  #write(opcode, payload) {
+    if (!this.#sock || this.#sock.destroyed) return;
+    const len = payload.length;
+    let header;
+    if (len < 126) { header = Buffer.alloc(2); header[1] = 0x80 | len; }
+    else if (len < 65536) { header = Buffer.alloc(4); header[1] = 0x80 | 126; header.writeUInt16BE(len, 2); }
+    else { header = Buffer.alloc(10); header[1] = 0x80 | 127; header.writeBigUInt64BE(BigInt(len), 2); }
+    header[0] = 0x80 | opcode;
+    const mask = randomBytes(4);              // client frames must be masked
+    const body = Buffer.from(payload);
+    for (let i = 0; i < body.length; i++) body[i] ^= mask[i & 3];
+    this.#sock.write(Buffer.concat([header, mask, body]));
+  }
+
+  send(text) { this.#write(0x1, Buffer.from(String(text), 'utf8')); }
+
+  close() {
+    if (this.#closed) return;
+    this.#write(0x8, Buffer.alloc(0));
+    this.#sock?.end();
+    this.#finish();
+  }
+}
+
 class CDP {
   #ws; #id = 0; #pending = new Map(); #eventHandlers = new Map(); #closeHandlers = [];
 
   async connect(wsUrl) {
+    const forceRaw = process.env.CDP_RAW_WEBSOCKET === '1' || typeof WebSocket === 'undefined';
+    if (forceRaw) return this.#open(wsUrl, NoOriginWebSocket);
+    try {
+      return await this.#open(wsUrl, WebSocket);
+    } catch (builtinErr) {
+      // Typical cause: Chrome answered 403 because the runtime's WebSocket sent an Origin
+      // header. Retry once without one before giving up, and keep both reasons if that fails too.
+      try {
+        return await this.#open(wsUrl, NoOriginWebSocket);
+      } catch (rawErr) {
+        throw new Error(`${builtinErr.message}; retry without Origin header: ${rawErr.message}`);
+      }
+    }
+  }
+
+  #open(wsUrl, Impl) {
     return new Promise((res, rej) => {
-      this.#ws = new WebSocket(wsUrl);
-      this.#ws.onopen = () => res();
+      let opened = false;
+      this.#ws = new Impl(wsUrl);
+      this.#ws.onopen = () => { opened = true; res(); };
       this.#ws.onerror = (e) => rej(new Error('WebSocket error: ' + (e.message || e.type)));
-      this.#ws.onclose = () => this.#closeHandlers.forEach(h => h());
+      this.#ws.onclose = () => { if (opened) this.#closeHandlers.forEach(h => h()); };
       this.#ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.id && this.#pending.has(msg.id)) {
